@@ -589,7 +589,10 @@ if cpu_state != CPUState.GPU:
     vram_state = VRAMState.DISABLED
 
 if cpu_state == CPUState.MPS:
-    vram_state = VRAMState.SHARED
+    if args.highvram or args.gpu_only:
+        vram_state = VRAMState.HIGH_VRAM
+    else:
+        vram_state = VRAMState.SHARED
 
 logging.info(f"Set vram state to: {vram_state.name}")
 
@@ -1208,7 +1211,7 @@ def unet_manual_cast(weight_dtype, inference_device, supported_dtypes=[torch.flo
     return torch.float32
 
 def text_encoder_offload_device():
-    if args.gpu_only:
+    if args.gpu_only or (mps_mode() and vram_state == VRAMState.HIGH_VRAM):
         return get_torch_device()
     else:
         return torch.device("cpu")
@@ -1279,7 +1282,7 @@ def vae_device():
     return get_torch_device()
 
 def vae_offload_device():
-    if args.gpu_only:
+    if args.gpu_only or (mps_mode() and vram_state == VRAMState.HIGH_VRAM):
         return get_torch_device()
     else:
         return torch.device("cpu")
@@ -1920,7 +1923,12 @@ def get_free_memory(dev=None, torch_free_too=False):
 
     if hasattr(dev, 'type') and (dev.type == 'cpu' or dev.type == 'mps'):
         mem_free_total = comfy.system_memory.virtual_memory_available()
-        mem_free_torch = mem_free_total
+        if dev.type == 'mps':
+            # Report unused Metal allocator cache (driver - active) instead of mem_free_total,
+            # otherwise free_memory() sees mem_free_torch > 25% and flushes Metal cache every load.
+            mem_free_torch = max(0, torch.mps.driver_allocated_memory() - torch.mps.current_allocated_memory())
+        else:
+            mem_free_torch = mem_free_total
     else:
         if is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)
