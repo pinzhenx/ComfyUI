@@ -22,6 +22,236 @@ from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, In
 from .token_stream import report_generated_tokens
 
 
+# Fused Metal kernels for GatedDeltaNet deferred decode on Apple Silicon MPS.
+# comfy_kitchen's portable fallback replays all 8 slots unconditionally with ~150
+# small PyTorch ops/layer (~250-320ms across 24 layers); fusing conv + replay +
+# tree/chain verify + RMSNormGated into two Metal kernels cuts that to ~10ms.
+_MPS_DELTANET_METAL_SRC = """
+#include <metal_stdlib>
+using namespace metal;
+
+template <typename T>
+inline void deltanet_conv_impl(
+    device const T* proj, device T* conv_state, device const T* conv_w, device const T* conv_b,
+    device T* proj_buf, device T* qkv_buf, device const int* ctl,
+    int B, int S, int C, int W, int taps, int has_bias, uint idx
+) {
+    if ((int)idx >= B * C) return;
+    int b = (int)idx / C;
+    int c = (int)idx % C;
+    int pending = ctl[0];
+    int parity = ctl[1];
+    int prev_p = 1 - parity;
+
+    device T* cs = conv_state + ((size_t)b * C + c) * W;
+    device const T* prev_pb = proj_buf + ((size_t)prev_p * B + b) * 8 * C + c;
+    device T* cur_pb = proj_buf + ((size_t)parity * B + b) * 8 * C + c;
+    device T* cur_qb = qkv_buf + (((size_t)parity * B + b) * C + c) * 8;
+    device const T* pr = proj + (size_t)b * S * C + c;
+    device const T* cw = conv_w + (size_t)c * taps;
+
+    float win[16];
+    float old_w[8];
+    for (int i = 0; i < W; i++) old_w[i] = float(cs[i]);
+    for (int i = 0; i < W; i++) {
+        int pos = pending + i;
+        float val = (pos < W) ? old_w[pos] : float(prev_pb[(size_t)ctl[2 + (pos - W)] * C]);
+        win[i] = val;
+        cs[i] = T(val);
+    }
+    for (int s = 0; s < S; s++) {
+        T pv = pr[(size_t)s * C];
+        win[W + s] = float(pv);
+        cur_pb[(size_t)s * C] = pv;
+    }
+
+    float bias = has_bias ? float(conv_b[c]) : 0.0f;
+    for (int s = 0; s < S; s++) {
+        float acc = bias;
+        int p = s;
+        int missing = 0;
+        for (int d = 0; d < taps; d++) {
+            float sample;
+            if (d == 0) {
+                sample = win[W + s];
+            } else {
+                p = (p >= 0) ? ctl[10 + p] : -1;
+                if (p >= 0) {
+                    sample = win[W + p];
+                } else {
+                    missing += 1;
+                    sample = win[W - missing];
+                }
+            }
+            acc += sample * float(cw[taps - 1 - d]);
+        }
+        float y = float(T(acc));
+        cur_qb[s] = T(y / (1.0f + exp(-y)));
+    }
+}
+
+template <typename T>
+inline void gated_delta_decode_impl(
+    device float* state, device const T* qkv_buf, device const float* gates_buf,
+    device const int* ctl, device const T* z, device const T* norm_w, device T* out,
+    int B, int S, int C, int key_dim, int Hk, int Hv, float scale, float eps,
+    threadgroup float* sk, threadgroup float* sq, threadgroup float* red, threadgroup float* red2,
+    uint bh, uint tid
+) {
+    if (tid >= 128) return;
+    int b = (int)bh / Hv;
+    int hv = (int)bh % Hv;
+    int hk = hv / (Hv / Hk);
+
+    int pending = ctl[0];
+    int parity = ctl[1];
+    int prev_p = 1 - parity;
+
+    device float* st = state + (size_t)bh * 128 * 128;
+    float col[128];
+    for (int j = 0; j < 128; j++) col[j] = st[j * 128 + tid];
+
+    size_t qkv_p_stride = (size_t)B * C * 8;
+    size_t gates_p_stride = (size_t)B * 8 * Hv * 2;
+    device const T* prev_qkv = qkv_buf + (size_t)prev_p * qkv_p_stride + (size_t)b * C * 8;
+    device const float* prev_gates = gates_buf + (size_t)prev_p * gates_p_stride + (size_t)b * 8 * Hv * 2;
+
+    for (int i = 0; i < pending; i++) {
+        int slot = ctl[2 + i];
+        float kv_raw = float(prev_qkv[((size_t)(key_dim + hk * 128 + tid)) * 8 + slot]);
+        red[tid] = kv_raw * kv_raw;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 64; stride > 0; stride >>= 1) {
+            if (tid < stride) red[tid] += red[tid + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        sk[tid] = kv_raw / max(sqrt(red[0]), 1e-12f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float d = prev_gates[((size_t)slot * Hv + hv) * 2 + 0];
+        float bet = prev_gates[((size_t)slot * Hv + hv) * 2 + 1];
+        float v_val = float(prev_qkv[((size_t)(2 * key_dim + hv * 128 + tid)) * 8 + slot]);
+        float kvm = 0.0f;
+        for (int j = 0; j < 128; j++) {
+            float s_dec = col[j] * d;
+            col[j] = s_dec;
+            kvm += sk[j] * s_dec;
+        }
+        float delta = (v_val - kvm) * bet;
+        for (int j = 0; j < 128; j++) col[j] += sk[j] * delta;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (pending > 0) {
+        for (int j = 0; j < 128; j++) st[j * 128 + tid] = col[j];
+    }
+
+    device const T* cur_qkv = qkv_buf + (size_t)parity * qkv_p_stride + (size_t)b * C * 8;
+    device const float* cur_gates = gates_buf + (size_t)parity * gates_p_stride + (size_t)b * 8 * Hv * 2;
+    float nw = float(norm_w[tid]);
+
+    for (int e = 0; e < S; e++) {
+        int entry = ctl[18 + e];
+        int row = entry & 15;
+        bool commit = (entry & 32) != 0;
+        float q_raw = float(cur_qkv[((size_t)(hk * 128 + tid)) * 8 + row]);
+        float k_raw = float(cur_qkv[((size_t)(key_dim + hk * 128 + tid)) * 8 + row]);
+        red[tid] = q_raw * q_raw;
+        red2[tid] = k_raw * k_raw;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 64; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                red[tid] += red[tid + stride];
+                red2[tid] += red2[tid + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        sq[tid] = q_raw * (scale / max(sqrt(red[0]), 1e-12f));
+        sk[tid] = k_raw / max(sqrt(red2[0]), 1e-12f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float d = cur_gates[((size_t)row * Hv + hv) * 2 + 0];
+        float bet = cur_gates[((size_t)row * Hv + hv) * 2 + 1];
+        float v_val = float(cur_qkv[((size_t)(2 * key_dim + hv * 128 + tid)) * 8 + row]);
+        float kvm = 0.0f;
+        for (int j = 0; j < 128; j++) kvm += sk[j] * (col[j] * d);
+        float delta = (v_val - kvm) * bet;
+        float o_val = 0.0f;
+        if (commit) {
+            for (int j = 0; j < 128; j++) {
+                float ns = col[j] * d + sk[j] * delta;
+                col[j] = ns;
+                o_val += sq[j] * ns;
+            }
+        } else {
+            for (int j = 0; j < 128; j++) {
+                float ns = col[j] * d + sk[j] * delta;
+                o_val += sq[j] * ns;
+            }
+        }
+        float oc = float(T(o_val));
+        red[tid] = oc * oc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 64; stride > 0; stride >>= 1) {
+            if (tid < stride) red[tid] += red[tid + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float rstd = rsqrt(red[0] / 128.0f + eps);
+        T y = T(oc * rstd * nw);
+        size_t z_idx = ((size_t)b * S + row) * (Hv * 128) + hv * 128 + tid;
+        float zv = float(z[z_idx]);
+        T g_silu = T(zv / (1.0f + exp(-zv)));
+        out[z_idx] = T(float(y) * float(g_silu));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#define DEFINE_DELTANET_MPS_KERNELS(SUFFIX, T) \
+kernel void deltanet_conv_mps_##SUFFIX( \
+    device const T* proj [[buffer(0)]], device T* conv_state [[buffer(1)]], \
+    device const T* conv_w [[buffer(2)]], device const T* conv_b [[buffer(3)]], \
+    device T* proj_buf [[buffer(4)]], device T* qkv_buf [[buffer(5)]], \
+    device const int* ctl [[buffer(6)]], \
+    constant int& B [[buffer(7)]], constant int& S [[buffer(8)]], \
+    constant int& C [[buffer(9)]], constant int& W [[buffer(10)]], \
+    constant int& taps [[buffer(11)]], constant int& has_bias [[buffer(12)]], \
+    uint idx [[thread_position_in_grid]] \
+) { \
+    deltanet_conv_impl<T>(proj, conv_state, conv_w, conv_b, proj_buf, qkv_buf, ctl, B, S, C, W, taps, has_bias, idx); \
+} \
+kernel void gated_delta_decode_mps_##SUFFIX( \
+    device float* state [[buffer(0)]], device const T* qkv_buf [[buffer(1)]], \
+    device const float* gates_buf [[buffer(2)]], device const int* ctl [[buffer(3)]], \
+    device const T* z [[buffer(4)]], device const T* norm_w [[buffer(5)]], \
+    device T* out [[buffer(6)]], \
+    constant int& B [[buffer(7)]], constant int& S [[buffer(8)]], \
+    constant int& C [[buffer(9)]], constant int& key_dim [[buffer(10)]], \
+    constant int& Hk [[buffer(11)]], constant int& Hv [[buffer(12)]], \
+    constant float& scale [[buffer(13)]], constant float& eps [[buffer(14)]], \
+    uint bh [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]] \
+) { \
+    threadgroup float sk[128], sq[128], red[128], red2[128]; \
+    gated_delta_decode_impl<T>(state, qkv_buf, gates_buf, ctl, z, norm_w, out, B, S, C, key_dim, Hk, Hv, scale, eps, sk, sq, red, red2, bh, tid); \
+}
+
+DEFINE_DELTANET_MPS_KERNELS(bf16, bfloat)
+DEFINE_DELTANET_MPS_KERNELS(f16, half)
+DEFINE_DELTANET_MPS_KERNELS(f32, float)
+"""
+
+_MPS_DELTANET_LIB = None
+_MPS_DELTANET_DTYPE_SUFFIX = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+
+
+def _get_mps_deltanet_lib():
+    global _MPS_DELTANET_LIB
+    if _MPS_DELTANET_LIB is None:
+        if hasattr(torch, "mps") and hasattr(torch.mps, "compile_shader"):
+            _MPS_DELTANET_LIB = torch.mps.compile_shader(_MPS_DELTANET_METAL_SRC)
+        else:
+            _MPS_DELTANET_LIB = False
+    return _MPS_DELTANET_LIB or None
+
+
 @dataclass
 class LinearKV(FixedKV):
     # DeltaNet state on the FixedKV interface: key=conv_state, value=recurrent_state (fp32)
@@ -380,18 +610,51 @@ class GatedDeltaNet(nn.Module):
             # decode: conv step into the side buffer, then gates + delta rule + gated norm in one
             # kernel; both first commit the previous step's accepted tokens
             kv = past_key_value
+            mps_suffix = _MPS_DELTANET_DTYPE_SUFFIX.get(x.dtype) if comfy.model_management.is_device_mps(x.device) else None
+            mps_lib = (
+                _get_mps_deltanet_lib()
+                if (mps_suffix is not None and self.key_head_dim == 128 and self.value_head_dim == 128
+                    and kv.conv_state.shape[2] <= 8 and seq_len <= 8
+                    and self.conv_kernel_size <= kv.conv_state.shape[2] + 1)
+                else None
+            )
             with comfy.ops.CastBiasWeightContext(self.conv1d, proj, offloadable=True) as (conv_weight, conv_bias):
-                comfy_kitchen.deltanet_conv_step_deferred(proj, kv.conv_state, conv_weight, conv_bias, kv.proj_buf, kv.qkv_buf, kv.ctl)
+                if mps_lib is not None:
+                    channels = proj.shape[2]
+                    cw = conv_weight.reshape(channels, -1).contiguous()
+                    has_bias = 1 if conv_bias is not None else 0
+                    cb = conv_bias.contiguous() if conv_bias is not None else cw
+                    getattr(mps_lib, f"deltanet_conv_mps_{mps_suffix}")(
+                        proj.contiguous(), kv.conv_state, cw, cb, kv.proj_buf, kv.qkv_buf, kv.ctl,
+                        batch_size, seq_len, channels, kv.conv_state.shape[2], cw.shape[1], has_bias,
+                        threads=(batch_size * channels,),
+                    )
+                else:
+                    comfy_kitchen.deltanet_conv_step_deferred(proj, kv.conv_state, conv_weight, conv_bias, kv.proj_buf, kv.qkv_buf, kv.ctl)
             with comfy.ops.CastBiasWeightContext(self.in_proj_a, x, offloadable=True) as (w_a, _), \
                  comfy.ops.CastBiasWeightContext(self.in_proj_b, x, offloadable=True) as (w_b, _):
                 if isinstance(w_a, QuantizedTensor):
                     w_a = w_a.dequantize()
                 if isinstance(w_b, QuantizedTensor):
                     w_b = w_b.dequantize()
-                core_attn_out = comfy_kitchen.gated_delta_decode_deferred(
-                    x, w_a, w_b, kv.dt_bias, kv.g_decay, kv.recurrent_state,
-                    self.key_dim, self.num_key_heads, self.key_head_dim ** -0.5, z, kv.norm_weight, self.norm.eps,
-                    kv.qkv_buf, kv.gates_buf, kv.sumsq_buf, kv.ctl)
+                if mps_lib is not None:
+                    parity = kv.ctl_tracker["parity"]
+                    beta = F.linear(x, w_b).sigmoid().float()
+                    decay = torch.exp(kv.g_decay * F.softplus(F.linear(x, w_a).float() + kv.dt_bias))
+                    kv.gates_buf[parity, :, :seq_len, :, 0] = decay
+                    kv.gates_buf[parity, :, :seq_len, :, 1] = beta
+                    core_attn_out = torch.empty((batch_size, seq_len, self.num_value_heads, self.value_head_dim), dtype=x.dtype, device=x.device)
+                    getattr(mps_lib, f"gated_delta_decode_mps_{mps_suffix}")(
+                        kv.recurrent_state, kv.qkv_buf, kv.gates_buf, kv.ctl, z.contiguous(), kv.norm_weight.contiguous(), core_attn_out,
+                        batch_size, seq_len, kv.qkv_buf.shape[2], self.key_dim, self.num_key_heads, self.num_value_heads,
+                        float(self.key_head_dim ** -0.5), float(self.norm.eps),
+                        threads=(batch_size * self.num_value_heads * 128,), group_size=(128,),
+                    )
+                else:
+                    core_attn_out = comfy_kitchen.gated_delta_decode_deferred(
+                        x, w_a, w_b, kv.dt_bias, kv.g_decay, kv.recurrent_state,
+                        self.key_dim, self.num_key_heads, self.key_head_dim ** -0.5, z, kv.norm_weight, self.norm.eps,
+                        kv.qkv_buf, kv.gates_buf, kv.sumsq_buf, kv.ctl)
             return self.out_proj(core_attn_out.reshape(batch_size, seq_len, -1)), past_key_value
 
         mixed_qkv = proj.transpose(1, 2)  # [B, conv_dim, seq_len]
@@ -893,14 +1156,15 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return [hot, *units], last_units
 
     def preprocess_embed(self, embed, device):
+        vis_dtype = torch.bfloat16 if comfy.model_management.is_device_mps(device) and comfy.model_management.should_use_bf16(device) else torch.float32
         if embed["type"] == "image":
             # Qwen3.5 normalizes to [-1, 1] (mean/std 0.5), same as Qwen3-VL.
             image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(embed["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
-            return self.visual(image.to(device, dtype=torch.float32), grid), grid
+            return self.visual(image.to(device, dtype=vis_dtype), grid), grid
         if embed["type"] == "video":
             height, width = embed["size"]
             video, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_video(embed["data"], height, width, patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
-            return self.visual(video.to(device, dtype=torch.float32), grid), grid
+            return self.visual(video.to(device, dtype=vis_dtype), grid), grid
         return None, None
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None, final_layer_norm_intermediate=True, dtype=None, embeds_info=[], past_key_values=None):
