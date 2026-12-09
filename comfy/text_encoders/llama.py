@@ -71,6 +71,33 @@ class FixedKVState(FixedKV):
         return position, seqlen, {"step": -1, "tree": None}
 
 
+def _mps_decode_gqa(q, k, v, kv_len, causal=True):
+    # Avoid comfy_kitchen._decode_gqa_torch casting the full-capacity KV cache to fp32 every step.
+    batch, heads, query_length, head_dim = q.shape
+    kv_heads, kv_capacity = k.shape[1], k.shape[2]
+    kv_len = min(max(int(kv_len), 0), kv_capacity)
+    if kv_len == 0:
+        return (
+            torch.zeros((batch, query_length, heads * head_dim), dtype=q.dtype, device=q.device),
+            torch.full((batch, heads, query_length), float("-inf"), dtype=torch.float32, device=q.device),
+        )
+    groups = heads // kv_heads
+    k_used = k[:, :, :kv_len]
+    v_used = v[:, :, :kv_len]
+    scores = torch.matmul(
+        q.reshape(batch, kv_heads, groups * query_length, head_dim),
+        k_used.transpose(-1, -2),
+    ).float() * (head_dim ** -0.5)
+    if causal and query_length > 1:
+        limit = (kv_len - query_length + 1) + torch.arange(query_length, device=q.device)
+        limit = limit.view(1, 1, query_length).expand(batch, 1, query_length).repeat(1, 1, groups).unsqueeze(-1)
+        scores.masked_fill_(torch.arange(kv_len, device=q.device) >= limit, float("-inf"))
+    lse = scores.logsumexp(-1)
+    probs = torch.exp(scores - lse.masked_fill(lse == float("-inf"), 0.0).unsqueeze(-1)).to(q.dtype)
+    out = torch.matmul(probs, v_used).view(batch, kv_heads, groups, query_length, head_dim)
+    return out.permute(0, 3, 1, 2, 4).reshape(batch, query_length, heads * head_dim), lse.view(batch, heads, query_length)
+
+
 class FixedKVCache(FixedKVState):
     # [B, kv heads, capacity, D] storage with shared decode position state.
     @classmethod
@@ -93,6 +120,12 @@ class FixedKVCache(FixedKVState):
 
     def attend(self, xq, xk, xv):
         tree = self.tracker["tree"]
+        if comfy.model_management.is_device_mps(xq.device):
+            kv_len = self.index if tree is not None else self.index + xq.shape[2]
+            out, lse = _mps_decode_gqa(xq, self.key, self.value, kv_len, causal=(tree is None))
+            if tree is not None:
+                return comfy_kitchen.flash_attention_decode_tree_merge(out, lse, xq, xk, xv, tree.mask, torch.empty_like(out))
+            return out
         if tree is not None:
             # every row attends the committed prefix, then its ancestors and itself through the log-sum-exp
             out, lse = comfy_kitchen.flash_attention_decode_gqa(xq, self.key, self.value, self.seqlen, return_lse=True, causal=False)
@@ -1327,7 +1360,7 @@ class BaseGenerate:
             top_probs, _ = probs_before_filter.max(dim=-1, keepdim=True)
             min_threshold = min_p * top_probs
             indices_to_remove = probs_before_filter < min_threshold
-            logits[indices_to_remove] = torch.finfo(logits.dtype).min
+            logits = logits.masked_fill(indices_to_remove, torch.finfo(logits.dtype).min)
 
         if top_p < 1.0:
             sorted_logits, sorted_indices = torch.sort(logits, descending=True)
@@ -1337,7 +1370,7 @@ class BaseGenerate:
             sorted_indices_to_remove[..., 0] = False
             indices_to_remove = torch.zeros_like(logits, dtype=torch.bool)
             indices_to_remove.scatter_(1, sorted_indices, sorted_indices_to_remove)
-            logits[indices_to_remove] = torch.finfo(logits.dtype).min
+            logits = logits.masked_fill(indices_to_remove, torch.finfo(logits.dtype).min)
 
         return torch.nn.functional.softmax(logits, dim=-1), top_indices
 
