@@ -492,6 +492,8 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
             weight = weight.dequantize()
         for f in s.weight_function:
             weight = f(weight)
+    elif not want_requant and getattr(s, "_full_precision_mm", False) and isinstance(weight, QuantizedTensor):
+        weight = weight.dequantize()
 
     return format_return((weight, bias, (offload_stream, weight_a, bias_a)), offloadable)
 
@@ -1436,11 +1438,17 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
                     f"{module.quant_format} layer {layer_name}: packed weight width {weight.shape[1]} "
                     f"does not match K={module._orig_shape[1]} at {bits} bits"
                 )
-            scale = pop_scale("weight_s_rel")
+            srel_key = f"{prefix}weight_s_rel"
+            scale = state_dict.pop(srel_key, None)
             if scale is None:
                 raise ValueError(f"Missing {module.quant_format} group scale (weight_s_rel) for layer {layer_name}")
             if scale.dtype == torch.uint8:
                 scale = scale.view(torch.float8_e4m3fn)
+            if comfy.model_management.mps_mode() and scale.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                # PyTorch MPS cannot cast float8 tensors; upcast group scales on CPU before transfer.
+                scale = scale.float()
+            scale = scale.to(device=device)
+            manually_loaded_keys.append(srel_key)
             params_conf = layer_conf.get("params", {})
             if not isinstance(params_conf, dict):
                 params_conf = {}
@@ -1456,11 +1464,42 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
         else:
             raise ValueError(f"Unsupported quantization format: {module.quant_format}")
 
-        params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
-        module.weight = torch.nn.Parameter(
-            QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
-            requires_grad=False,
-        )
+        mps_dev = comfy.model_management.get_torch_device() if comfy.model_management.mps_mode() else None
+        if (
+            mps_dev is not None
+            and module.quant_format in ("float8_e4m3fn", "float8_e5m2")
+        ):
+            # PyTorch MPS lacks float8 cast/dequant kernels; dequantize on CPU once at load time.
+            cpu_scales = {k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in scales.items()}
+            cpu_params = layout_cls.Params(**cpu_scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+            dequantized = QuantizedTensor(
+                weight.to(device="cpu", dtype=qconfig["storage_t"]), module.layout_type, cpu_params
+            ).dequantize().to(device=device, dtype=compute_dtype)
+            module.weight = torch.nn.Parameter(dequantized, requires_grad=False)
+            module.layout_type = None
+            module.quant_format = None
+        elif (
+            mps_dev is not None
+            and module.quant_format in get_disabled_quant_formats(mps_dev)
+            and module.quant_format not in ("mxfp8", "nvfp4")
+            and comfy.model_management.get_free_memory(mps_dev) > max(weight.numel() * 4, 32 * 1024 ** 3)
+        ):
+            # MPS has no native int8/w4a8 matmul (aten::_int_mm unsupported); pre-dequantize once
+            # when unified memory is plentiful to avoid repeating dequant/rotation every step.
+            mps_scales = {k: v.to(device=mps_dev) if isinstance(v, torch.Tensor) else v for k, v in scales.items()}
+            mps_params = layout_cls.Params(**mps_scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+            dequantized = QuantizedTensor(
+                weight.to(device=mps_dev, dtype=qconfig["storage_t"]), module.layout_type, mps_params
+            ).dequantize().to(device=device, dtype=compute_dtype)
+            module.weight = torch.nn.Parameter(dequantized, requires_grad=False)
+            module.layout_type = None
+            module.quant_format = None
+        else:
+            params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+            module.weight = torch.nn.Parameter(
+                QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
+                requires_grad=False,
+            )
 
         if load_extra_params:
             for param_name in qconfig["parameters"]:
@@ -1885,9 +1924,21 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         orig_shape=(self.num_embeddings, self.embedding_dim),
                         **extra,
                     )
-                    self.weight = torch.nn.Parameter(
-                        QuantizedTensor(weight.to(dtype=qconfig["storage_t"]), qconfig["comfy_tensor_layout"], params),
-                        requires_grad=False)
+                    qtensor = QuantizedTensor(weight.to(dtype=qconfig["storage_t"]), qconfig["comfy_tensor_layout"], params)
+                    mps_dev = comfy.model_management.get_torch_device() if comfy.model_management.mps_mode() else None
+                    if (
+                        mps_dev is not None
+                        and quant_format in get_disabled_quant_formats(mps_dev)
+                        and comfy.model_management.get_free_memory(mps_dev) > max(weight.numel() * 4, 32 * 1024 ** 3)
+                    ):
+                        dequant_dev = "cpu" if quant_format in ("float8_e4m3fn", "float8_e5m2") else mps_dev
+                        target_dev = weight.device if self.weight.device.type == "meta" else self.weight.device
+                        dequantized = qtensor.to(device=dequant_dev).dequantize().to(device=target_dev, dtype=MixedPrecisionOps._compute_dtype)
+                        self.weight = torch.nn.Parameter(dequantized, requires_grad=False)
+                        self.layout_type = None
+                        self.quant_format = None
+                    else:
+                        self.weight = torch.nn.Parameter(qtensor, requires_grad=False)
                 elif layer_conf is not None:
                     # Unsupported format — restore the marker so it round-trips; fall through to default load.
                     state_dict[f"{prefix}comfy_quant"] = torch.tensor(
