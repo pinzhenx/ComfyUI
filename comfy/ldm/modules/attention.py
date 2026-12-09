@@ -254,6 +254,16 @@ def wrap_attn(func):
 
 @wrap_attn
 def attention_basic(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+    # Large VLM/LLM prefills pass small_input=True; materializing full O(N^2) scores in MPS bmm
+    # causes huge Metal allocations and SIGSEGV in MPSNDArrayMultiaryKernel. Sub-quad also
+    # outperforms PyTorch 2.12 MPS SDPA (which falls back to O(N^2) math) on both speed and memory.
+    if (
+        model_management.is_device_mps(q.device)
+        and (mask is None or mask.dtype != torch.bool)
+        and q.shape[-2] * k.shape[-2] > 2048 * 2048
+    ):
+        return attention_sub_quad(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
+
     attn_precision = get_attn_precision(attn_precision, q.dtype)
 
     if skip_reshape:
@@ -354,6 +364,9 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
     _, _, k_tokens = key.shape
 
     mem_free_total, _ = model_management.get_free_memory(query.device, True)
+    if model_management.is_device_mps(query.device):
+        # Cap chunk budget on high-RAM unified memory Macs to avoid multi-10GB Metal allocations.
+        mem_free_total = min(mem_free_total, 16 * 1024 ** 3)
 
     kv_chunk_size_min = None
     kv_chunk_size = None
