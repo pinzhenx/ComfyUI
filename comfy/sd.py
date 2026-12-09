@@ -311,6 +311,8 @@ class CLIP:
         self.layer_idx = None
         self.use_clip_schedule = False
         logging.info("CLIP/text encoder model load device: {}, offload device: {}, current: {}, dtype: {}".format(load_device, offload_device, params['device'], dtype))
+        if model_management.is_device_cpu(load_device) and not model_management.is_device_cpu(model_management.get_torch_device()):
+            logging.warning("CLIP/text encoder running on CPU while {} is available.".format(model_management.get_torch_device()))
         self.tokenizer_options = {}
 
     def clone(self, disable_dynamic=False):
@@ -2571,6 +2573,7 @@ def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable
     if not model_management.is_device_cpu(offload_device):
         model.to(offload_device)
     model.load_model_weights(new_sd, "", assign=model_patcher.is_dynamic())
+    logging.info("Diffusion model load device: {}, offload device: {}, dtype: {}".format(load_device, offload_device, unet_dtype))
     left_over = sd.keys()
     if len(left_over) > 0:
         logging.info("left over keys in diffusion model: {}".format(left_over))
